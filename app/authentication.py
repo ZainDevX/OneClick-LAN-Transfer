@@ -41,6 +41,23 @@ def normalize_pairing_code(code: str) -> str:
     """Strip spaces, dashes, and non-digit characters from user input."""
     return "".join(c for c in code if c.isdigit())
 
+
+def recv_line(sock, max_bytes: int = 65536) -> str:
+    """
+    Read one UTF-8 newline-terminated control message without buffering past '\\n'.
+    Using sock.makefile('r') on a socket that switches between JSON headers and raw
+    binary file chunks can pre-buffer binary payload bytes and corrupt transfers.
+    """
+    buf = bytearray()
+    while len(buf) < max_bytes:
+        chunk = sock.recv(1)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if chunk == b"\n":
+            break
+    return buf.decode("utf-8", errors="strict")
+
 def generate_session_token() -> str:
     """Generate a random 32-byte hexadecimal session token."""
     return secrets.token_hex(32)
@@ -140,7 +157,7 @@ def server_authenticate_client(conn, expected_pairing_code: str) -> Tuple[bool, 
         conn.sendall(challenge_msg.encode("utf-8"))
 
         # 2. Read client response
-        raw_resp = conn.makefile("r", encoding="utf-8").readline()
+        raw_resp = recv_line(conn)
         if not raw_resp:
             return False, "Client closed connection before authentication."
 
@@ -188,10 +205,9 @@ def client_authenticate_host(conn, input_pairing_code: str) -> Tuple[bool, str]:
     """
     try:
         norm_key = normalize_pairing_code(input_pairing_code)
-        reader = conn.makefile("r", encoding="utf-8")
 
         # 1. Receive server challenge
-        raw_msg = reader.readline()
+        raw_msg = recv_line(conn)
         if not raw_msg:
             return False, "Host terminated connection unexpectedly."
 
@@ -212,7 +228,7 @@ def client_authenticate_host(conn, input_pairing_code: str) -> Tuple[bool, str]:
         conn.sendall(resp_payload.encode("utf-8"))
 
         # 3. Receive host verification
-        raw_auth_result = reader.readline()
+        raw_auth_result = recv_line(conn)
         if not raw_auth_result:
             return False, "Host closed connection during verification."
 

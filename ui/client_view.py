@@ -287,10 +287,21 @@ class ClientView(QWidget):
         self.status_pill.setStyle(self.status_pill.style())
         QMessageBox.information(self, "Network Configured", f"Client IP configured successfully.\n\n{result.message}")
 
+    def _configured_port(self) -> int:
+        window = self.window()
+        settings = getattr(window, "settings", None)
+        if settings is not None:
+            try:
+                return int(settings.get("port", 52428))
+            except (TypeError, ValueError):
+                pass
+        return 52428
+
     def test_connectivity(self):
         target_ip = self.host_ip_input.text().strip()
+        port = self._configured_port()
         self.test_ping_btn.setEnabled(False)
-        self._job_thread = FunctionThread(lambda: self.net_mgr.test_connectivity(target_ip), self)
+        self._job_thread = FunctionThread(lambda: self.net_mgr.test_connectivity(target_ip, port=port), self)
         self._job_thread.succeeded.connect(self._on_ping_ready)
         self._job_thread.failed.connect(self._on_ping_failed)
         self._job_thread.start()
@@ -317,7 +328,7 @@ class ClientView(QWidget):
 
         service = ClientService(
             host_ip=host_ip,
-            port=52428,
+            port=self._configured_port(),
             destination_dir=self.dest_input.text().strip()
         )
         service.on_progress_update = self.bridge.progress.emit

@@ -177,6 +177,7 @@ class HostView(QWidget):
         self.adapters: List[AdapterInfo] = []
         self.selected_paths: List[str] = []
         self._net_thread: Optional[FunctionThread] = None
+        self._error_latched = False
         self._pairing_plain = "--- ---"
         self.bridge = HostBridge(self)
         self.bridge.client_connected.connect(self._on_client_connected)
@@ -441,8 +442,31 @@ class HostView(QWidget):
         self.ip_value.setText(ip)
         self.status_mark.set_state(kind)
 
+    def _configured_port(self) -> int:
+        window = self.window()
+        settings = getattr(window, "settings", None)
+        if settings is not None:
+            try:
+                return int(settings.get("port", 52428))
+            except (TypeError, ValueError):
+                pass
+        return 52428
+
+    def _configured_host_ip(self) -> str:
+        window = self.window()
+        settings = getattr(window, "settings", None)
+        if settings is not None:
+            val = str(settings.get("host_ip", "192.168.50.1") or "").strip()
+            if val:
+                return val
+        return "192.168.50.1"
+
     def _show_idle_link(self) -> None:
         if self.host_service and self.host_service.is_running:
+            return
+        if self._net_thread is not None and self._net_thread.isRunning():
+            return
+        if self._error_latched:
             return
         if not self.adapters:
             detecting = (
@@ -463,9 +487,11 @@ class HostView(QWidget):
             self._set_service_status("Cable disconnected", "wait", "—")
 
     def _on_adapter_changed(self, _index: int) -> None:
+        self._error_latched = False
         self._show_idle_link()
 
     def _request_refresh(self):
+        self._error_latched = False
         window = self.window()
         refresher = getattr(window, "refresh_adapters", None)
         if refresher is not None:
@@ -512,15 +538,22 @@ class HostView(QWidget):
         if idx < 0 or not self.adapters:
             return
 
+        self._error_latched = False
         adapter = self.adapters[idx]
+        host_ip = self._configured_host_ip()
+        port = self._configured_port()
+        current_ip = adapter.config.ipv4_address or "—"
         if not adapter.is_connected:
-            self._set_service_status("Cable unplugged — configuring anyway…", "wait", "—")
+            self._set_service_status("Cable unplugged — configuring anyway…", "wait", current_ip)
         else:
-            self._set_service_status("Configuring network…", "wait", "—")
+            self._set_service_status("Configuring network…", "wait", current_ip)
         self.start_host_btn.setEnabled(False)
         self.adapter_combo.setEnabled(False)
 
-        self._net_thread = FunctionThread(lambda: self.net_mgr.configure_host_network(adapter), self)
+        self._net_thread = FunctionThread(
+            lambda: self.net_mgr.configure_host_network(adapter, port=port, host_ip=host_ip),
+            self,
+        )
         self._net_thread.succeeded.connect(self._on_host_net_ready)
         self._net_thread.failed.connect(self._on_host_net_failed)
         self._net_thread.start()
@@ -529,27 +562,31 @@ class HostView(QWidget):
         self._fail_host_config(message)
 
     def _on_host_net_ready(self, result):
-        self._notify_network_changed()
         if not result.ip_verified:
             self._fail_host_config(result.message)
+            self._notify_network_changed()
             return
+        self._notify_network_changed()
         if result.firewall_ok is False:
             QMessageBox.warning(self, "Firewall Rule Failed", result.message)
         self._start_listener()
 
     def _start_listener(self):
-        self.host_service = HostService(bind_ip="192.168.50.1", port=52428)
+        host_ip = self._configured_host_ip()
+        port = self._configured_port()
+        self.host_service = HostService(bind_ip=host_ip, port=port)
         self.host_service.set_shared_paths(self.selected_paths)
         self.host_service.on_client_connected = self.bridge.client_connected.emit
         self.host_service.on_client_disconnected = self.bridge.client_disconnected.emit
         self.host_service.on_progress_update = self.bridge.progress.emit
         self.host_service.on_status_change = self.bridge.status.emit
         self.host_service.on_error = self.bridge.error.emit
-        self._set_service_status("Starting host…", "wait", "—")
+        self._set_service_status("Starting host…", "wait", host_ip)
         self.host_service.start()
 
     def _on_host_status(self, text: str):
         if text.startswith("Ready on") and self.host_service is not None:
+            self._error_latched = False
             self._show_code(self.host_service.display_code)
             self._set_start_button(True)
             self.start_host_btn.setEnabled(True)
@@ -560,11 +597,18 @@ class HostView(QWidget):
         self._fail_host_config(message)
 
     def _fail_host_config(self, message: str):
+        self._error_latched = True
         self._release_host_service()
         self._set_start_button(False)
         self.start_host_btn.setEnabled(True)
         self.adapter_combo.setEnabled(True)
-        self._set_service_status("Configuration failed", "bad", "—")
+        idx = self.adapter_combo.currentIndex()
+        current_ip = (
+            self.adapters[idx].config.ipv4_address
+            if 0 <= idx < len(self.adapters) and self.adapters[idx].config.ipv4_address
+            else "—"
+        )
+        self._set_service_status("Configuration failed", "bad", current_ip)
         self._show_code("--- ---")
         QMessageBox.critical(self, "Host Did Not Start", message)
 
@@ -587,6 +631,7 @@ class HostView(QWidget):
         service.stop()
 
     def stop_host(self):
+        self._error_latched = False
         self._release_host_service()
         self._set_start_button(False)
         self.start_host_btn.setEnabled(bool(self.adapters))

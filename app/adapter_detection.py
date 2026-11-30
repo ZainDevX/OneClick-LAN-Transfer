@@ -98,6 +98,7 @@ def get_all_adapters() -> List[AdapterInfo]:
         raw_list = []
 
     adapters = []
+    addrs_by_name = _safe_net_if_addrs()
     for item in raw_list:
         name = str(item.get("Name", "")).strip()
         desc = str(item.get("InterfaceDescription", "")).strip()
@@ -145,6 +146,7 @@ def get_all_adapters() -> List[AdapterInfo]:
         )
 
         is_connected = (status.lower() == "up")
+        config = _extract_ipv4_config(addrs_by_name.get(name, []))
 
         adapter = AdapterInfo(
             name=name,
@@ -157,7 +159,8 @@ def get_all_adapters() -> List[AdapterInfo]:
             is_connected=is_connected,
             is_physical_ethernet=is_physical_ethernet,
             is_wifi=is_wifi,
-            is_virtual=is_virtual
+            is_virtual=is_virtual,
+            config=config,
         )
         adapters.append(adapter)
 
@@ -171,14 +174,17 @@ def get_adapter_ip_config(interface_index: int) -> AdapterConfig:
     config = AdapterConfig()
     ps_cmd = (
         f"$idx = {interface_index}; "
-        "$ip = Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1 IPAddress, PrefixLength; "
+        "$ip = Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+        "Sort-Object @{Expression={if ($_.AddressState -eq 'Preferred') {0} else {1}}}, "
+        "@{Expression={if ($_.IPAddress -like '169.254.*') {1} else {0}}} | "
+        "Select-Object -First 1 IPAddress, PrefixLength; "
         "$intf = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object Dhcp; "
         "$gw = (Get-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop; "
         "$dns = (Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses; "
         "[PSCustomObject]@{"
         "  IP = $ip.IPAddress; "
         "  Prefix = $ip.PrefixLength; "
-        "  Dhcp = if ($intf.Dhcp -eq 1) { $true } else { $false }; "
+        "  Dhcp = if ($intf.Dhcp -eq 1 -or $intf.Dhcp -eq 'Enabled') { $true } else { $false }; "
         "  Gateway = $gw; "
         "  DNS = $dns "
         "} | ConvertTo-Json -Compress"
@@ -208,15 +214,134 @@ def prefix_to_netmask(prefix: int) -> str:
     return f"{(mask >> 24) & 0xff}.{(mask >> 16) & 0xff}.{(mask >> 8) & 0xff}.{mask & 0xff}"
 
 
+def netmask_to_prefix(netmask: Optional[str]) -> Optional[int]:
+    """Convert dotted IPv4 subnet mask (e.g. 255.255.255.0) to CIDR prefix length."""
+    if not netmask:
+        return None
+    parts = netmask.split(".")
+    if len(parts) != 4:
+        return None
+    try:
+        bits = "".join(f"{int(p):08b}" for p in parts)
+    except ValueError:
+        return None
+    if "01" in bits:
+        return None
+    return bits.count("1")
+
+
+def _safe_net_if_addrs() -> Dict[str, Any]:
+    """Return psutil.net_if_addrs() safely without raising on unexpected OS errors."""
+    try:
+        import psutil
+        return psutil.net_if_addrs()
+    except Exception as exc:
+        logger.warning(f"psutil.net_if_addrs failed: {exc}")
+        return {}
+
+
+def _extract_ipv4_config(entries: List[Any]) -> AdapterConfig:
+    """Build AdapterConfig with current IPv4/netmask from psutil address entries."""
+    ipv4_entries = [
+        entry for entry in entries
+        if getattr(entry, "family", None) == socket.AF_INET and getattr(entry, "address", None)
+    ]
+    if not ipv4_entries:
+        return AdapterConfig()
+    # Prefer non-APIPA (non-169.254.x.x) address if multiple IPv4 addresses exist
+    chosen = next(
+        (entry for entry in ipv4_entries if not entry.address.startswith("169.254.")),
+        ipv4_entries[0],
+    )
+    mask = getattr(chosen, "netmask", None)
+    return AdapterConfig(
+        ipv4_address=chosen.address,
+        subnet_mask=mask,
+        prefix_length=netmask_to_prefix(mask),
+    )
+
+
 def ipv4_addresses_on(adapter_name: str) -> List[str]:
     """IPv4 addresses currently assigned to one adapter, by its Windows name."""
-    import psutil
-
     addresses = []
-    for entry in psutil.net_if_addrs().get(adapter_name, []):
+    for entry in _safe_net_if_addrs().get(adapter_name, []):
         if entry.family == socket.AF_INET and entry.address:
             addresses.append(entry.address)
     return addresses
+
+
+def ipv4_assigned_anywhere(ip_address: str) -> bool:
+    """True when ip_address appears on any local network interface."""
+    for entries in _safe_net_if_addrs().values():
+        for entry in entries:
+            if entry.family == socket.AF_INET and entry.address == ip_address:
+                return True
+    return False
+
+
+def can_bind_ipv4(ip_address: str) -> bool:
+    """
+    True when Windows Winsock permits binding a TCP socket to ip_address right now.
+    On Windows, an IPv4 address in Duplicate Address Detection 'Tentative' state,
+    'Duplicate' state, or on a media-disconnected interface raises WinError 10049.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((ip_address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def adapter_has_usable_ipv4(
+    adapter_name: str,
+    expected_ip: str,
+    expected_netmask: Optional[str] = "255.255.255.0",
+    bind_checker: Optional[Callable[[str], bool]] = None,
+) -> bool:
+    """
+    True when adapter_name already holds expected_ip (with expected_netmask)
+    AND the address has finished DAD (Preferred) so Winsock can bind to it immediately.
+    """
+    matched = False
+    for entry in _safe_net_if_addrs().get(adapter_name, []):
+        if entry.family == socket.AF_INET and entry.address == expected_ip:
+            if not expected_netmask or getattr(entry, "netmask", None) == expected_netmask:
+                matched = True
+                break
+    if not matched:
+        return False
+    checker = bind_checker or can_bind_ipv4
+    return checker(expected_ip)
+
+
+def diagnose_ipv4_state(interface_index: int, expected_ip: str) -> Dict[str, Optional[str]]:
+    """
+    Inspect Windows NetAdapter and NetIPAddress state when IP verification fails.
+    Returns dict with keys: adapter_status, media_state, address_state.
+    """
+    ps_cmd = (
+        f"$idx = {interface_index}; "
+        "$ad = Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue | "
+        "Select-Object -First 1 Status, MediaConnectionState; "
+        f"$ip = Get-NetIPAddress -InterfaceIndex $idx -IPAddress '{expected_ip}' -ErrorAction SilentlyContinue | "
+        "Select-Object -First 1 AddressState; "
+        "[PSCustomObject]@{"
+        "  AdapterStatus = if ($ad) { [string]$ad.Status } else { $null }; "
+        "  MediaState = if ($ad) { [string]$ad.MediaConnectionState } else { $null }; "
+        "  AddressState = if ($ip) { [string]$ip.AddressState } else { $null } "
+        "} | ConvertTo-Json -Compress"
+    )
+    data = run_powershell_json(ps_cmd)
+    if isinstance(data, dict):
+        return {
+            "adapter_status": data.get("AdapterStatus"),
+            "media_state": data.get("MediaState"),
+            "address_state": data.get("AddressState"),
+        }
+    return {"adapter_status": None, "media_state": None, "address_state": None}
 
 
 def wait_for_ipv4(
@@ -225,17 +350,21 @@ def wait_for_ipv4(
     timeout: float = 3.0,
     interval: float = 0.1,
     read_addresses: Optional[Callable[[], List[str]]] = None,
+    require_bindable: bool = False,
+    is_bindable: Optional[Callable[[str], bool]] = None,
 ) -> tuple[bool, List[str]]:
     """
-    Poll until expected_ip is assigned to adapter_name.
-    Returns as soon as it appears. After timeout, returns the last addresses seen.
+    Poll until expected_ip is assigned to adapter_name (and bindable in Winsock
+    when require_bindable is True, ensuring Windows IPv4 DAD has reached Preferred).
+    Returns as soon as ready. After timeout, returns the last addresses seen.
     """
     reader = read_addresses or (lambda: ipv4_addresses_on(adapter_name))
+    bind_checker = is_bindable or can_bind_ipv4
     deadline = time.monotonic() + timeout
     found: List[str] = []
     while True:
         found = list(reader())
-        if expected_ip in found:
+        if expected_ip in found and (not require_bindable or bind_checker(expected_ip)):
             return True, found
         if time.monotonic() >= deadline:
             return False, found

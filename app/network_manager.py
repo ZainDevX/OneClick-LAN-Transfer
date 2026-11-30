@@ -14,15 +14,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Tuple
 
-from .adapter_detection import AdapterInfo, find_subnet_conflict, get_adapter_ip_config, wait_for_ipv4
+from .adapter_detection import (
+    AdapterInfo,
+    adapter_has_usable_ipv4,
+    diagnose_ipv4_state,
+    find_subnet_conflict,
+    get_adapter_ip_config,
+    wait_for_ipv4,
+)
 from .permissions import (
     PrivilegedCommand,
     adapter_name_is_safe,
     command_is_allowed,
     get_hidden_subprocess_kwargs,
+    is_admin,
+    run_command_capturing,
     run_privileged_commands,
 )
-from .firewall_manager import firewall_add_command, firewall_delete_command, rule_exists
+from .firewall_manager import (
+    firewall_add_command,
+    firewall_delete_command,
+    firewall_rule_matches,
+    rule_exists,
+)
 from .error_handler import AppError, get_error
 
 logger = logging.getLogger("OneClickLAN.NetworkManager")
@@ -33,7 +47,9 @@ DEFAULT_NETMASK = "255.255.255.0"
 DEFAULT_TRANSFER_PORT = 52428
 
 BACKUP_DIR = Path(os.environ.get("LOCALAPPDATA", ".")) / "OneClickLAN" / "backups"
-IP_VERIFY_TIMEOUT_SECONDS = 3.0
+# Windows IPv4 Duplicate Address Detection (DAD) keeps a newly set static IP in
+# 'Tentative' state (refusing Winsock bind with WinError 10049) for ~1.5-3.5s.
+IP_VERIFY_TIMEOUT_SECONDS = 8.0
 IP_VERIFY_INTERVAL_SECONDS = 0.1
 
 
@@ -75,6 +91,22 @@ class NetworkManager:
         """
         Save the complete original network configuration to disk before making any changes.
         """
+        safe_name = "".join([c if c.isalnum() else "_" for c in adapter.name])
+        backup_file = self.backup_dir / f"backup_{safe_name}_{adapter.interface_index}.json"
+
+        # If an un-restored backup file already exists from before OneClick LAN
+        # modified this adapter, NEVER overwrite it with our temporary 192.168.50.x IP.
+        if backup_file.exists():
+            try:
+                with open(backup_file, "r", encoding="utf-8") as f:
+                    existing = json.load(f)
+                if isinstance(existing, dict) and existing.get("adapter_name"):
+                    logger.info("Retaining previous original backup before static assignment.")
+                    self.original_backup_file = backup_file
+                    return backup_file
+            except Exception:
+                pass
+
         # Read this adapter only. Keep the supplied config when Windows returns nothing.
         fresh_config = get_adapter_ip_config(adapter.interface_index)
         if fresh_config.ipv4_address is not None or fresh_config.dns_servers:
@@ -94,24 +126,6 @@ class NetworkManager:
             "dns_servers": adapter.config.dns_servers,
         }
 
-        # Safe filename
-        safe_name = "".join([c if c.isalnum() else "_" for c in adapter.name])
-        backup_file = self.backup_dir / f"backup_{safe_name}_{adapter.interface_index}.json"
-
-        # If backup file already exists and we are not restored yet, do NOT overwrite it
-        # with our own static IP! Only write if not already backed up or if DHCP.
-        if backup_file.exists():
-            try:
-                with open(backup_file, "r") as f:
-                    existing = json.load(f)
-                # If existing is already a static 192.168.50.x from an earlier run, don't overwrite
-                if existing.get("ipv4_address") in [HOST_DEFAULT_IP, CLIENT_DEFAULT_IP]:
-                    logger.info("Retaining previous original backup before static assignment.")
-                    self.original_backup_file = backup_file
-                    return backup_file
-            except Exception:
-                pass
-
         with open(backup_file, "w", encoding="utf-8") as f:
             json.dump(backup_data, f, indent=4)
 
@@ -127,9 +141,11 @@ class NetworkManager:
         set_private_profile: bool = True,
         extra_commands: Optional[list[PrivilegedCommand]] = None,
         expect_firewall: bool = False,
+        require_bindable: bool = True,
     ) -> NetworkApplyResult:
         """
-        Configure one Ethernet adapter and verify the address is actually present.
+        Configure one Ethernet adapter and verify the address is actually present
+        and ready for Winsock socket operations (past Windows IPv4 DAD Tentative state).
         Every privileged command for this action runs inside one elevation.
         """
         if adapter.is_wifi:
@@ -145,47 +161,106 @@ class NetworkManager:
         self.save_original_config(adapter)
         self.active_adapter = adapter
 
-        commands = [
-            PrivilegedCommand(_static_ip_command(adapter.name, ip_address, subnet_mask), True, "Set static IP"),
-            PrivilegedCommand(
-                f'netsh interface ipv4 delete dnsservers name="{adapter.name}" all',
-                False,
-                "Clear DNS",
-            ),
-        ]
-        if set_private_profile:
-            profile_command = _private_profile_command(adapter.name)
-            if command_is_allowed(profile_command):
-                commands.append(PrivilegedCommand(profile_command, False, "Private network profile"))
+        # If this adapter already holds the exact static IP/mask in 'Preferred' (bindable)
+        # state, do NOT run 'netsh interface ipv4 set address' again — doing so tears down
+        # the working address and forces a ~2-3s Windows DAD 'Tentative' reset (WinError 10049).
+        already_usable = adapter_has_usable_ipv4(adapter.name, ip_address, subnet_mask)
+        commands: list[PrivilegedCommand] = []
+        if not already_usable:
+            commands.append(
+                PrivilegedCommand(_static_ip_command(adapter.name, ip_address, subnet_mask), True, "Set static IP")
+            )
+            commands.append(
+                PrivilegedCommand(
+                    f'netsh interface ipv4 delete dnsservers name="{adapter.name}" all',
+                    False,
+                    "Clear DNS",
+                )
+            )
+            if set_private_profile:
+                profile_command = _private_profile_command(adapter.name)
+                if command_is_allowed(profile_command):
+                    commands.append(PrivilegedCommand(profile_command, False, "Private network profile"))
+        else:
+            logger.info(
+                "Adapter %s already has usable IP %s/%s (Preferred); skipping netsh IP reset.",
+                adapter.name,
+                ip_address,
+                subnet_mask,
+            )
+
         if extra_commands:
             commands.extend(extra_commands)
 
-        logger.info("Applying network commands for %s -> %s", adapter.name, ip_address)
-        batch = run_privileged_commands(commands)
-        if batch.cancelled:
-            raise AppError(get_error("ELEVATION_CANCELLED"))
-        if batch.launch_error:
-            raise AppError(get_error("STATIC_IP_FAILED", batch.launch_error))
+        batch_results = []
+        if commands:
+            logger.info("Applying network commands for %s -> %s", adapter.name, ip_address)
+            batch = run_privileged_commands(commands)
+            if batch.cancelled:
+                raise AppError(get_error("ELEVATION_CANCELLED"))
+            if batch.launch_error:
+                raise AppError(get_error("STATIC_IP_FAILED", batch.launch_error))
+            batch_results = batch.results
 
-        ip_result = _labeled(batch.results, "Set static IP")
-        if ip_result is None or not ip_result.ok:
-            detail = _command_output(ip_result) or "The static IP command did not run."
-            logger.error("Static IP command failed: %s", detail)
-            raise AppError(get_error("STATIC_IP_FAILED", detail))
+            if not already_usable:
+                ip_result = _labeled(batch_results, "Set static IP")
+                if ip_result is None or not ip_result.ok:
+                    detail = _command_output(ip_result) or "The static IP command did not run."
+                    logger.error("Static IP command failed: %s", detail)
+                    raise AppError(get_error("STATIC_IP_FAILED", detail))
 
         verified, found = wait_for_ipv4(
             adapter.name,
             ip_address,
             timeout=IP_VERIFY_TIMEOUT_SECONDS,
             interval=IP_VERIFY_INTERVAL_SECONDS,
+            require_bindable=require_bindable,
         )
-        warnings = _optional_warnings(batch.results)
-        firewall_ok = _firewall_status(batch.results, expect_firewall)
+        warnings = _optional_warnings(batch_results)
+        firewall_ok = _firewall_status(batch_results, expect_firewall)
         if not verified:
+            diag = diagnose_ipv4_state(adapter.interface_index, ip_address)
+            addr_state = diag.get("address_state")
+            media_state = diag.get("media_state")
+            adapter_status = diag.get("adapter_status")
+
+            if addr_state == "Duplicate":
+                detail = (
+                    f"Another computer on the Ethernet cable is already using {ip_address} "
+                    f"(Windows DAD state: Duplicate). Set one PC to Host Mode ({HOST_DEFAULT_IP}) "
+                    f"and the other PC to Client Mode ({CLIENT_DEFAULT_IP})."
+                )
+                logger.error("Duplicate IP detected on wire: %s", detail)
+                return NetworkApplyResult(
+                    ip_verified=False,
+                    firewall_ok=firewall_ok,
+                    message=get_error("IP_CONFLICT", detail).format_user_message(),
+                    warnings=warnings,
+                )
+
+            link_down = (
+                (media_state and media_state.lower() == "disconnected")
+                or (adapter_status and adapter_status.lower() != "up")
+            )
+            if ip_address in found and link_down:
+                detail = (
+                    f"Windows assigned {ip_address} to {adapter.name} (state: {addr_state or 'Tentative'}), "
+                    "but the Ethernet cable link is disconnected, so Windows keeps the socket inactive "
+                    "until both ends of the Ethernet cable are plugged in and powered on."
+                )
+                logger.error("Adapter link down during IP verification: %s", detail)
+                return NetworkApplyResult(
+                    ip_verified=False,
+                    firewall_ok=firewall_ok,
+                    message=get_error("CABLE_DISCONNECTED", detail).format_user_message(),
+                    warnings=warnings,
+                )
+
             found_text = ", ".join(found) if found else "no IPv4 address"
+            state_note = f" (Windows AddressState: {addr_state})" if addr_state else ""
             cable = " The Ethernet cable looks disconnected." if not adapter.is_connected else ""
             detail = (
-                f"Expected {ip_address} on {adapter.name}, found {found_text}.{cable}"
+                f"Expected usable {ip_address} on {adapter.name}, found {found_text}{state_note}.{cable}"
             )
             logger.error("Verification mismatch: %s", detail)
             return NetworkApplyResult(
@@ -195,10 +270,21 @@ class NetworkManager:
                 warnings=warnings,
             )
 
-        logger.info("Verified static IP %s on %s", ip_address, adapter.name)
+        # Best-effort post-DAD profile update when already elevated, since Windows NLA
+        # creates/refreshes the connection profile only after DAD finishes.
+        if not already_usable and set_private_profile and is_admin():
+            profile_command = _private_profile_command(adapter.name)
+            if command_is_allowed(profile_command):
+                run_command_capturing(profile_command, "Private network profile", required=False, timeout=5.0)
+                warnings = [
+                    w for w in warnings
+                    if not w.startswith("Windows did not mark the adapter Private.")
+                ]
+
+        logger.info("Verified usable static IP %s on %s", ip_address, adapter.name)
         message = f"Configured {adapter.name} with IP {ip_address}."
         if firewall_ok is False:
-            firewall_result = _labeled(batch.results, "Firewall rule")
+            firewall_result = _labeled(batch_results, "Firewall rule")
             firewall_detail = _command_output(firewall_result) or "The firewall command failed."
             message = (
                 f"{adapter.name} is using {ip_address}, but the firewall rule was not added. "
@@ -213,28 +299,43 @@ class NetworkManager:
             warnings=warnings,
         )
 
-    def configure_host_network(self, adapter: AdapterInfo, port: int = DEFAULT_TRANSFER_PORT) -> NetworkApplyResult:
+    def configure_host_network(
+        self,
+        adapter: AdapterInfo,
+        port: int = DEFAULT_TRANSFER_PORT,
+        host_ip: str = HOST_DEFAULT_IP,
+    ) -> NetworkApplyResult:
         """Set the host address and firewall rule in one administrator prompt."""
-        extras = []
+        extras: list[PrivilegedCommand] = []
         firewall_expected = True
-        if rule_exists():
-            firewall_expected = True
-        else:
-            extras.append(PrivilegedCommand(firewall_add_command(port), True, "Firewall rule"))
+        if not firewall_rule_matches(port=port, local_ip=host_ip):
+            if rule_exists():
+                extras.append(PrivilegedCommand(firewall_delete_command(), False, "Clean old firewall"))
+            extras.append(PrivilegedCommand(firewall_add_command(port=port, local_ip=host_ip), True, "Firewall rule"))
         result = self.configure_adapter_static_ip(
             adapter,
-            HOST_DEFAULT_IP,
+            host_ip,
             DEFAULT_NETMASK,
             extra_commands=extras,
             expect_firewall=firewall_expected,
+            require_bindable=True,
         )
         if not extras and result.ip_verified and result.firewall_ok is None:
             result.firewall_ok = True
         return result
 
-    def configure_client_network(self, adapter: AdapterInfo) -> NetworkApplyResult:
+    def configure_client_network(
+        self,
+        adapter: AdapterInfo,
+        client_ip: str = CLIENT_DEFAULT_IP,
+    ) -> NetworkApplyResult:
         """Set the client address. No firewall change is required on the client."""
-        return self.configure_adapter_static_ip(adapter, CLIENT_DEFAULT_IP, DEFAULT_NETMASK)
+        return self.configure_adapter_static_ip(
+            adapter,
+            client_ip,
+            DEFAULT_NETMASK,
+            require_bindable=bool(adapter.is_connected),
+        )
 
     def restore_adapter_configuration(self, adapter: Optional[AdapterInfo] = None) -> Tuple[bool, str]:
         """
@@ -269,21 +370,33 @@ class NetworkManager:
             commands = _restore_commands(adapter_name, data)
         except AppError as exc:
             return False, exc.detail.format_user_message()
+
+        # If the saved config was static and the adapter already has that exact static IP/mask,
+        # avoid resetting the interface unnecessarily; only run DNS/firewall cleanup if needed.
+        if not data.get("dhcp_enabled", True):
+            orig_ip = data.get("ipv4_address")
+            orig_mask = data.get("subnet_mask") or DEFAULT_NETMASK
+            if orig_ip and adapter_has_usable_ipv4(adapter_name, orig_ip, orig_mask):
+                commands = [cmd for cmd in commands if cmd.label != "Restore address"]
+
         if rule_exists():
             commands.append(PrivilegedCommand(firewall_delete_command(), False, "Remove firewall"))
 
         logger.info("Restoring adapter '%s' (DHCP: %s)...", adapter_name, data.get("dhcp_enabled", True))
-        batch = run_privileged_commands(commands)
-        if batch.cancelled:
-            return False, "Administrator permission was cancelled. The adapter was not restored."
-        if batch.launch_error:
-            return False, f"Restoration failed: {batch.launch_error}"
+        batch_results = []
+        if commands:
+            batch = run_privileged_commands(commands)
+            if batch.cancelled:
+                return False, "Administrator permission was cancelled. The adapter was not restored."
+            if batch.launch_error:
+                return False, f"Restoration failed: {batch.launch_error}"
+            batch_results = batch.results
 
-        address_result = _labeled(batch.results, "Restore address")
-        if address_result is None or not address_result.ok:
-            detail = _command_output(address_result) or "The restore command did not run."
-            logger.error("Restore address command failed: %s", detail)
-            return False, f"Restoration failed: {detail}"
+            address_result = _labeled(batch_results, "Restore address")
+            if address_result is not None and not address_result.ok:
+                detail = _command_output(address_result) or "The restore command did not run."
+                logger.error("Restore address command failed: %s", detail)
+                return False, f"Restoration failed: {detail}"
 
         try:
             backup_file.unlink(missing_ok=True)
@@ -291,7 +404,7 @@ class NetworkManager:
             pass
         self.active_adapter = None
         message = f"Successfully restored {adapter_name} to original settings."
-        warnings = _optional_warnings(batch.results)
+        warnings = _optional_warnings(batch_results)
         if warnings:
             message += "\n\nNotes:\n" + "\n".join(warnings)
         return True, message

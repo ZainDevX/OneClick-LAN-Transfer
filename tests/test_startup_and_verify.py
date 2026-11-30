@@ -102,6 +102,105 @@ class TestIpVerification(unittest.TestCase):
         self.assertIn("10049", text)
         self.assertIn("192.168.50.1", text)
 
+    def test_wait_waits_past_dad_tentative_until_bindable(self):
+        """Regression test: psutil sees Tentative IP immediately, but Winsock bind fails until Preferred."""
+        bind_polls = {"count": 0}
+
+        def fake_bindable(ip: str) -> bool:
+            self.assertEqual(ip, "192.168.50.1")
+            bind_polls["count"] += 1
+            return bind_polls["count"] >= 4
+
+        verified, found = wait_for_ipv4(
+            "Ethernet",
+            "192.168.50.1",
+            timeout=2.0,
+            interval=0.01,
+            read_addresses=lambda: ["192.168.50.1"],
+            require_bindable=True,
+            is_bindable=fake_bindable,
+        )
+        self.assertTrue(verified)
+        self.assertEqual(found, ["192.168.50.1"])
+        self.assertEqual(bind_polls["count"], 4)
+
+    def test_wait_times_out_when_address_stays_unusable(self):
+        verified, found = wait_for_ipv4(
+            "Ethernet",
+            "192.168.50.1",
+            timeout=0.05,
+            interval=0.01,
+            read_addresses=lambda: ["192.168.50.1"],
+            require_bindable=True,
+            is_bindable=lambda _ip: False,
+        )
+        self.assertFalse(verified)
+        self.assertEqual(found, ["192.168.50.1"])
+
+    def test_firewall_command_covers_direct_cable_and_stays_allowed(self):
+        from app.firewall_manager import firewall_add_command
+
+        cmd = firewall_add_command(52428, local_ip="192.168.50.1")
+        self.assertTrue(command_is_allowed(cmd))
+        self.assertIn("localip=192.168.50.1", cmd)
+        self.assertIn("remoteip=localsubnet", cmd)
+        self.assertIn("profile=any", cmd)
+
+    def test_recv_line_leaves_trailing_binary_bytes_untouched(self):
+        import socket
+        from app.authentication import recv_line
+
+        left, right = socket.socketpair()
+        try:
+            binary_tail = b"\xff\xfe\x00\x89PNG\r\n\x1a\n\xde\xad\xbe\xef"
+            left.sendall(b'{"status":"READY"}\n' + binary_tail)
+            header = recv_line(right)
+            self.assertEqual(header, '{"status":"READY"}\n')
+            remaining = right.recv(len(binary_tail))
+            self.assertEqual(remaining, binary_tail)
+        finally:
+            left.close()
+            right.close()
+
+    def test_host_view_shows_adapter_ip_and_preserves_error_banner(self):
+        from PySide6.QtWidgets import QApplication
+        from app.adapter_detection import AdapterConfig, AdapterInfo
+        from app.network_manager import NetworkManager
+        from ui.host_view import HostView
+        import tempfile
+        import shutil
+
+        app = QApplication.instance() or QApplication([])
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            view = HostView(NetworkManager(backup_dir=tmp))
+            adapter = AdapterInfo(
+                name="Ethernet",
+                interface_description="Realtek PCIe GbE Family Controller",
+                interface_index=9,
+                mac_address="8C-16-45-B4-4C-4B",
+                status="Up",
+                link_speed="1 Gbps",
+                physical_media_type="802.3",
+                is_connected=True,
+                is_physical_ethernet=True,
+                is_wifi=False,
+                is_virtual=False,
+                config=AdapterConfig(ipv4_address="192.168.50.1", subnet_mask="255.255.255.0", prefix_length=24),
+            )
+            view.apply_adapters([adapter])
+            app.processEvents()
+            self.assertEqual(view.service_pill.text(), "Connected")
+            self.assertEqual(view.ip_value.text(), "192.168.50.1")
+
+            # Latching an error must not be overwritten by background apply_adapters
+            view._error_latched = True
+            view._set_service_status("Configuration failed", "bad", "192.168.50.1")
+            view.apply_adapters([adapter])
+            self.assertEqual(view.service_pill.text(), "Configuration failed")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class TestCache(unittest.TestCase):
     def test_ttl_expires(self):

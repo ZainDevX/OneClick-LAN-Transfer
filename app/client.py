@@ -16,7 +16,8 @@ from typing import List, Dict, Optional, Callable, Any, Tuple
 from .file_manager import FileManager
 from .authentication import (
     create_client_ssl_context,
-    client_authenticate_host
+    client_authenticate_host,
+    recv_line,
 )
 from .integrity import verify_file_integrity, compute_file_sha256
 from .transfer_engine import receive_file_stream, TransferStatsTracker, TransferProgress
@@ -101,8 +102,7 @@ class ClientService:
             req = json.dumps({"action": "LIST_FILES", "token": self.session_token}) + "\n"
             self.tls_conn.sendall(req.encode("utf-8"))
 
-            reader = self.tls_conn.makefile("r", encoding="utf-8")
-            line = reader.readline()
+            line = recv_line(self.tls_conn)
             if not line:
                 return False, []
 
@@ -218,8 +218,7 @@ class ClientService:
                     }) + "\n"
                     self.tls_conn.sendall(req.encode("utf-8"))
 
-                    reader = self.tls_conn.makefile("r", encoding="utf-8")
-                    line = reader.readline()
+                    line = recv_line(self.tls_conn)
                     if not line:
                         raise AppError(get_error("TRANSFER_INTERRUPTED", "Host closed connection before stream."))
 
@@ -296,7 +295,7 @@ class ClientService:
                     "token": self.session_token
                 }) + "\n"
                 self.tls_conn.sendall(req_hash.encode("utf-8"))
-                hash_line = self.tls_conn.makefile("r", encoding="utf-8").readline()
+                hash_line = recv_line(self.tls_conn)
                 hash_data = json.loads(hash_line.strip()) if hash_line else {}
                 expected_hash = hash_data.get("sha256", "")
 

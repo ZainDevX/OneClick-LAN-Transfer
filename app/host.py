@@ -6,6 +6,7 @@ and streams file data over direct Gigabit Ethernet.
 
 import os
 import json
+import time
 import socket
 import select
 import logging
@@ -13,11 +14,13 @@ import threading
 from pathlib import Path
 from typing import List, Dict, Optional, Callable, Any
 
+from .adapter_detection import ipv4_assigned_anywhere
 from .file_manager import FileManager, FileItem
 from .authentication import (
     generate_pairing_code,
     generate_ephemeral_tls_cert,
     create_server_ssl_context,
+    recv_line,
     server_authenticate_client
 )
 from .integrity import compute_file_sha256
@@ -26,16 +29,25 @@ from .error_handler import AppError, get_error
 
 logger = logging.getLogger("OneClickLAN.Host")
 
+BIND_DAD_RETRY_SECONDS = 5.0
+BIND_DAD_RETRY_INTERVAL = 0.15
+
 
 def format_host_error(exc: Exception, bind_ip: str, port: int) -> str:
     """User-facing text for a host socket failure."""
     winerror = getattr(exc, "winerror", None)
     if isinstance(exc, OSError) and winerror == 10049:
+        if ipv4_assigned_anywhere(bind_ip):
+            return (
+                f"The host could not listen on {bind_ip}:{port} (WinError 10049). "
+                f"Windows shows {bind_ip} on an adapter, but it is still inactive or conflicted "
+                "(Tentative / Duplicate state). Ensure both ends of the Ethernet cable are connected "
+                "and the other PC is set to 192.168.50.2 (Client Mode), not 192.168.50.1."
+            )
         return (
             f"The host could not listen on {bind_ip}:{port}. "
-            "That address is not assigned to this computer, so Windows refused the socket "
-            "(WinError 10049). The network change did not stick. "
-            "Approve the administrator prompt and try again."
+            "That address is not assigned to an active adapter on this computer, so Windows "
+            "refused the socket (WinError 10049). Check the Ethernet cable connection and try again."
         )
     if isinstance(exc, OSError) and winerror == 10048:
         return (
@@ -146,10 +158,25 @@ class HostService:
             generate_ephemeral_tls_cert(cert_file, key_file)
             ssl_ctx = create_server_ssl_context(cert_file, key_file)
 
-            # 2. Bind raw socket
+            # 2. Bind raw socket (retry briefly if address is completing Windows DAD Tentative state)
             raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            raw_sock.bind((self.bind_ip, self.port))
+            deadline = time.monotonic() + BIND_DAD_RETRY_SECONDS
+            while True:
+                try:
+                    raw_sock.bind((self.bind_ip, self.port))
+                    break
+                except OSError as bind_exc:
+                    if (
+                        getattr(bind_exc, "winerror", None) == 10049
+                        and self.is_running
+                        and time.monotonic() < deadline
+                        and ipv4_assigned_anywhere(self.bind_ip)
+                    ):
+                        time.sleep(BIND_DAD_RETRY_INTERVAL)
+                        continue
+                    raw_sock.close()
+                    raise
             raw_sock.listen(5)
             self.server_sock = raw_sock
             self.ready_event.set()
@@ -214,12 +241,11 @@ class HostService:
 
     def _handle_client_session(self, conn: socket.socket) -> None:
         """Process commands from authenticated client."""
-        reader = conn.makefile("r", encoding="utf-8")
         tracker = TransferStatsTracker()
 
         try:
             while self.is_running and not self.is_cancelled:
-                line = reader.readline()
+                line = recv_line(conn)
                 if not line:
                     break
 

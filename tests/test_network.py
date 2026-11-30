@@ -75,5 +75,92 @@ class TestNetwork(unittest.TestCase):
         self.assertEqual(data["default_gateway"], "192.168.1.1")
         self.assertEqual(len(data["dns_servers"]), 2)
 
+    def test_backup_retains_original_dhcp_config_across_repeated_runs(self):
+        """Regression test: second configure call must not overwrite original DHCP backup with 192.168.50.1."""
+        from unittest.mock import patch
+
+        dhcp_adapter = AdapterInfo(
+            name="MockEthernet",
+            interface_description="Mock Controller",
+            interface_index=999,
+            mac_address="00-11-22-33-44-55",
+            status="Up",
+            link_speed="1 Gbps",
+            physical_media_type="802.3",
+            is_connected=True,
+            is_physical_ethernet=True,
+            is_wifi=False,
+            is_virtual=False,
+            config=AdapterConfig(dhcp_enabled=True, ipv4_address=None),
+        )
+        with patch("app.network_manager.get_adapter_ip_config", return_value=AdapterConfig(dhcp_enabled=True, ipv4_address=None)):
+            backup_file = self.net_mgr.save_original_config(dhcp_adapter)
+
+        static_adapter = AdapterInfo(
+            name="MockEthernet",
+            interface_description="Mock Controller",
+            interface_index=999,
+            mac_address="00-11-22-33-44-55",
+            status="Up",
+            link_speed="1 Gbps",
+            physical_media_type="802.3",
+            is_connected=True,
+            is_physical_ethernet=True,
+            is_wifi=False,
+            is_virtual=False,
+            config=AdapterConfig(dhcp_enabled=False, ipv4_address="192.168.50.1", subnet_mask="255.255.255.0"),
+        )
+        with patch("app.network_manager.get_adapter_ip_config") as query_again:
+            self.net_mgr.save_original_config(static_adapter)
+            query_again.assert_not_called()
+
+        saved = json.loads(backup_file.read_text(encoding="utf-8"))
+        self.assertTrue(saved["dhcp_enabled"])
+        self.assertIsNone(saved["ipv4_address"])
+
+    def test_skips_netsh_reset_when_static_ip_already_usable(self):
+        """Regression test: already-Preferred 192.168.50.1 must not re-run 'netsh set address'."""
+        from unittest.mock import patch
+        from app.permissions import BatchResult, CommandResult
+
+        adapter = AdapterInfo(
+            name="Ethernet",
+            interface_description="Realtek PCIe GbE Family Controller",
+            interface_index=9,
+            mac_address="8C-16-45-B4-4C-4B",
+            status="Up",
+            link_speed="1 Gbps",
+            physical_media_type="802.3",
+            is_connected=True,
+            is_physical_ethernet=True,
+            is_wifi=False,
+            is_virtual=False,
+            config=AdapterConfig(dhcp_enabled=False, ipv4_address="192.168.50.1", subnet_mask="255.255.255.0"),
+        )
+
+        captured_commands = []
+
+        def fake_run(cmds):
+            captured_commands.extend(cmds)
+            return BatchResult(results=[
+                CommandResult(label=c.label, command=c.command, returncode=0, stdout="Ok.", stderr="", ok=True, required=c.required)
+                for c in cmds
+            ])
+
+        with patch("app.network_manager.get_adapter_ip_config", return_value=adapter.config), \
+                patch("app.network_manager.find_subnet_conflict", return_value=None), \
+                patch("app.network_manager.adapter_has_usable_ipv4", return_value=True), \
+                patch("app.network_manager.firewall_rule_matches", return_value=False), \
+                patch("app.network_manager.rule_exists", return_value=False), \
+                patch("app.network_manager.run_privileged_commands", side_effect=fake_run), \
+                patch("app.network_manager.wait_for_ipv4", return_value=(True, ["192.168.50.1"])):
+            res = self.net_mgr.configure_host_network(adapter)
+
+        self.assertTrue(res.ip_verified)
+        self.assertTrue(res.firewall_ok)
+        labels = [c.label for c in captured_commands]
+        self.assertNotIn("Set static IP", labels)
+        self.assertIn("Firewall rule", labels)
+
 if __name__ == "__main__":
     unittest.main()
