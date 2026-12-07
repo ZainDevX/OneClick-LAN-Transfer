@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 56" width="320" height="56" role="img" aria-label="Download OneClick LAN Transfer for Windows">
+  <defs>
+    <linearGradient id="btnGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#008A58"/>
+      <stop offset="100%" stop-color="#006241"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="318" height="54" rx="12" fill="url(#btnGrad)" stroke="#3DDC84" stroke-opacity="0.45" stroke-width="1.5"/>
+
+  <!-- Download icon -->
+  <g transform="translate(26, 15)" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M13 2 V16"/>
+    <path d="M7.5 11 L13 16.5 L18.5 11"/>
+    <path d="M4 21 H22"/>
+  </g>
+
+  <!-- Primary CTA label -->
+  <text x="64" y="27" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="0.2">
+    Download for Windows
+  </text>
+
+  <!-- Subtitle -->
+  <text x="64" y="43" fill="#D4E9E2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500">
+    Portable ZIP (64-bit) · No Python Required
+  </text>
+</svg>
