@@ -74,14 +74,6 @@ class SettingsView(QWidget):
         port_row.addStretch(1)
         c_layout.addLayout(port_row)
 
-        # Chunk Buffer Size
-        chunk_row = QHBoxLayout()
-        chunk_row.addWidget(QLabel("Streaming Buffer Size:"))
-        self.chunk_combo = QComboBox()
-        self.chunk_combo.addItems(["1 MB (Low Memory)", "2 MB (Optimal Gigabit)", "4 MB (High Performance)", "8 MB (Max Throughput)"])
-        chunk_row.addWidget(self.chunk_combo, 1)
-        c_layout.addLayout(chunk_row)
-
         # Default Save Directory
         dir_row = QHBoxLayout()
         dir_row.addWidget(QLabel("Default Save Folder:"))

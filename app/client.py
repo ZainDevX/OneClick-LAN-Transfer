@@ -8,6 +8,7 @@ import os
 import json
 import time
 import socket
+import hashlib
 import logging
 import threading
 from pathlib import Path
@@ -19,22 +20,46 @@ from .authentication import (
     client_authenticate_host,
     recv_line,
 )
-from .integrity import verify_file_integrity, compute_file_sha256
-from .transfer_engine import receive_file_stream, TransferStatsTracker, TransferProgress
+from .integrity import verify_file_integrity
+from .transfer_engine import (
+    configure_high_speed_socket,
+    receive_file_stream,
+    TransferStatsTracker,
+    TransferProgress,
+)
 from .error_handler import AppError, get_error
 
 logger = logging.getLogger("OneClickLAN.Client")
+
+
+def _hash_prefix_into(hasher, file_path: Path, length: int) -> None:
+    """Feed the first `length` bytes of an existing .part file into `hasher` for resumed transfers."""
+    buf_len = min(4 * 1024 * 1024, max(65536, length))
+    buf = bytearray(buf_len)
+    view = memoryview(buf)
+    remaining = length
+    with open(file_path, "rb", buffering=0) as f:
+        while remaining > 0:
+            to_read = min(buf_len, remaining)
+            n = f.readinto(view[:to_read])
+            if not n:
+                break
+            hasher.update(view[:n])
+            remaining -= n
+
 
 class ClientService:
     def __init__(
         self,
         host_ip: str = "192.168.50.1",
         port: int = 52428,
-        destination_dir: Optional[str] = None
+        destination_dir: Optional[str] = None,
+        verify_sha256: bool = True,
     ):
         self.host_ip = host_ip
         self.port = port
         self.destination_dir = destination_dir or str(Path.home() / "Downloads" / "OneClickLAN_Transfers")
+        self.verify_sha256 = verify_sha256
 
         # Session state
         self.session_token: Optional[str] = None
@@ -64,6 +89,7 @@ class ClientService:
         try:
             logger.info(f"Connecting to Host at {self.host_ip}:{self.port}...")
             raw_sock = socket.create_connection((self.host_ip, self.port), timeout=timeout)
+            configure_high_speed_socket(raw_sock)
             ssl_ctx = create_client_ssl_context()
             self.tls_conn = ssl_ctx.wrap_socket(raw_sock)
 
@@ -209,6 +235,8 @@ class ClientService:
                         offset = current_part_size
 
                 # Request file from Host
+                computed_sha256: Optional[str] = None
+                expected_sha256: str = ""
                 if offset < total_file_size:
                     req = json.dumps({
                         "action": "DOWNLOAD_FILE",
@@ -226,8 +254,12 @@ class ClientService:
                     if resp.get("status") != "READY":
                         raise AppError(get_error("TRANSFER_INTERRUPTED", resp.get("reason", "Host not ready.")))
 
-                    expected_sha256 = resp.get("expected_sha256")
+                    expected_sha256 = resp.get("expected_sha256") or ""
                     bytes_to_receive = total_file_size - offset
+
+                    stream_hasher = hashlib.sha256() if self.verify_sha256 else None
+                    if stream_hasher is not None and offset > 0 and part_path.exists():
+                        _hash_prefix_into(stream_hasher, part_path, offset)
 
                     file_received = 0
 
@@ -255,15 +287,23 @@ class ClientService:
                                 status="Transferring"
                             ))
 
-                    receive_file_stream(
+                    received_now = receive_file_stream(
                         sock=self.tls_conn,
                         part_path=part_path,
                         expected_bytes=bytes_to_receive,
                         offset=offset,
                         progress_callback=on_chunk,
                         pause_flag=lambda: self.is_paused,
-                        cancel_flag=lambda: self.is_cancelled
+                        cancel_flag=lambda: self.is_cancelled,
+                        hasher=stream_hasher,
                     )
+                    if not self.is_cancelled and received_now < bytes_to_receive:
+                        raise AppError(get_error(
+                            "TRANSFER_INTERRUPTED",
+                            f"Stream ended early after {offset + received_now}/{total_file_size} bytes.",
+                        ))
+                    if stream_hasher is not None:
+                        computed_sha256 = stream_hasher.hexdigest().lower()
                 else:
                     # File was already fully downloaded in .part
                     cumulative_batch_bytes += total_file_size
@@ -271,38 +311,42 @@ class ClientService:
                 if self.is_cancelled:
                     break
 
-                # Post-transfer SHA-256 integrity verification
-                if self.on_progress_update:
-                    pct = (cumulative_batch_bytes / total_batch_bytes) * 100 if total_batch_bytes > 0 else 100.0
-                    self.on_progress_update(TransferProgress(
-                        current_file_name=file_name,
-                        file_index=idx,
-                        total_files=len(targets),
-                        file_bytes_transferred=total_file_size,
-                        file_total_bytes=total_file_size,
-                        total_bytes_transferred=cumulative_batch_bytes,
-                        total_batch_bytes=total_batch_bytes,
-                        speed_mb_s=0.0,
-                        eta_seconds=0,
-                        percentage=pct,
-                        status="Verifying SHA-256..."
-                    ))
+                # Post-transfer SHA-256 integrity verification (instant via single-pass stream hash)
+                if self.verify_sha256:
+                    if self.on_progress_update:
+                        pct = (cumulative_batch_bytes / total_batch_bytes) * 100 if total_batch_bytes > 0 else 100.0
+                        self.on_progress_update(TransferProgress(
+                            current_file_name=file_name,
+                            file_index=idx,
+                            total_files=len(targets),
+                            file_bytes_transferred=total_file_size,
+                            file_total_bytes=total_file_size,
+                            total_bytes_transferred=cumulative_batch_bytes,
+                            total_batch_bytes=total_batch_bytes,
+                            speed_mb_s=tracker.last_speed,
+                            eta_seconds=0,
+                            percentage=pct,
+                            status="Verifying SHA-256..."
+                        ))
 
-                # Query expected hash if not already received
-                req_hash = json.dumps({
-                    "action": "GET_FILE_HASH",
-                    "relative_path": rel_path,
-                    "token": self.session_token
-                }) + "\n"
-                self.tls_conn.sendall(req_hash.encode("utf-8"))
-                hash_line = recv_line(self.tls_conn)
-                hash_data = json.loads(hash_line.strip()) if hash_line else {}
-                expected_hash = hash_data.get("sha256", "")
+                    if not expected_sha256:
+                        req_hash = json.dumps({
+                            "action": "GET_FILE_HASH",
+                            "relative_path": rel_path,
+                            "token": self.session_token
+                        }) + "\n"
+                        self.tls_conn.sendall(req_hash.encode("utf-8"))
+                        hash_line = recv_line(self.tls_conn)
+                        hash_data = json.loads(hash_line.strip()) if hash_line else {}
+                        expected_sha256 = hash_data.get("sha256", "")
 
-                # Verify local file hash
-                if expected_hash:
-                    if not verify_file_integrity(str(part_path), expected_hash):
-                        raise AppError(get_error("HASH_MISMATCH", f"Checksum verification failed for {file_name}"))
+                    if expected_sha256:
+                        if computed_sha256 is not None:
+                            valid = (computed_sha256 == expected_sha256.lower().strip())
+                        else:
+                            valid = verify_file_integrity(str(part_path), expected_sha256)
+                        if not valid:
+                            raise AppError(get_error("HASH_MISMATCH", f"Checksum verification failed for {file_name}"))
 
                 # Rename .part to final destination safely
                 conflict_resolved_path = FileManager.resolve_file_conflict(final_path, conflict_strategy="rename")
@@ -316,13 +360,15 @@ class ClientService:
                     self.on_transfer_complete()
 
         except AppError as ae:
-            logger.error(f"Application error during transfer: {ae.detail.title}")
-            if self.on_error:
-                self.on_error(ae.detail.format_user_message())
+            if not self.is_cancelled:
+                logger.error(f"Application error during transfer: {ae.detail.title}")
+                if self.on_error:
+                    self.on_error(ae.detail.format_user_message())
         except Exception as e:
-            logger.error(f"Unexpected error during transfer: {e}")
-            if self.on_error:
-                err = get_error("TRANSFER_INTERRUPTED", str(e))
-                self.on_error(err.format_user_message())
+            if not self.is_cancelled:
+                logger.error(f"Unexpected error during transfer: {e}")
+                if self.on_error:
+                    err = get_error("TRANSFER_INTERRUPTED", str(e))
+                    self.on_error(err.format_user_message())
         finally:
             self.is_transferring = False

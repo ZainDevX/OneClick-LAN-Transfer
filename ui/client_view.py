@@ -297,6 +297,13 @@ class ClientView(QWidget):
                 pass
         return 52428
 
+    def _verify_sha256_enabled(self) -> bool:
+        window = self.window()
+        settings = getattr(window, "settings", None)
+        if settings is not None:
+            return bool(settings.get("verify_sha256", True))
+        return True
+
     def test_connectivity(self):
         target_ip = self.host_ip_input.text().strip()
         port = self._configured_port()
@@ -329,7 +336,8 @@ class ClientView(QWidget):
         service = ClientService(
             host_ip=host_ip,
             port=self._configured_port(),
-            destination_dir=self.dest_input.text().strip()
+            destination_dir=self.dest_input.text().strip(),
+            verify_sha256=self._verify_sha256_enabled(),
         )
         service.on_progress_update = self.bridge.progress.emit
         service.on_transfer_complete = self.bridge.transfer_complete.emit

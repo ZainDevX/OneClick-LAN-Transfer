@@ -9,10 +9,11 @@ import json
 import time
 import socket
 import select
+import hashlib
 import logging
 import threading
 from pathlib import Path
-from typing import List, Dict, Optional, Callable, Any
+from typing import List, Dict, Optional, Callable, Any, Tuple
 
 from .adapter_detection import ipv4_assigned_anywhere
 from .file_manager import FileManager, FileItem
@@ -24,7 +25,12 @@ from .authentication import (
     server_authenticate_client
 )
 from .integrity import compute_file_sha256
-from .transfer_engine import send_file_stream, TransferStatsTracker, TransferProgress
+from .transfer_engine import (
+    configure_high_speed_socket,
+    send_file_stream,
+    TransferStatsTracker,
+    TransferProgress,
+)
 from .error_handler import AppError, get_error
 
 logger = logging.getLogger("OneClickLAN.Host")
@@ -71,6 +77,7 @@ class HostService:
         self.display_code, self.raw_pairing_code = generate_pairing_code()
         self.shared_items: List[FileItem] = []
         self.total_shared_bytes: int = 0
+        self._hash_cache: Dict[str, Tuple[float, int, str]] = {}
 
         # State flags
         self.is_running = False
@@ -194,6 +201,7 @@ class HostService:
                         continue
 
                     client_raw, client_addr = self.server_sock.accept()
+                    configure_high_speed_socket(client_raw)
                     logger.info(f"Incoming connection from {client_addr}")
 
                     # TLS wrap
@@ -239,9 +247,41 @@ class HostService:
         finally:
             self.is_running = False
 
+    def _lookup_cached_hash(self, abs_path: str) -> Optional[str]:
+        """Return cached SHA-256 when file mtime and size are unchanged."""
+        key = str(Path(abs_path).resolve())
+        cached = self._hash_cache.get(key)
+        if not cached:
+            return None
+        try:
+            st = os.stat(key)
+        except OSError:
+            return None
+        if cached[0] == st.st_mtime and cached[1] == st.st_size:
+            return cached[2]
+        return None
+
+    def _store_cached_hash(self, abs_path: str, digest: str) -> None:
+        try:
+            key = str(Path(abs_path).resolve())
+            st = os.stat(key)
+            self._hash_cache[key] = (st.st_mtime, st.st_size, digest.lower())
+        except OSError:
+            pass
+
+    def _get_or_compute_hash(self, abs_path: str) -> Optional[str]:
+        cached = self._lookup_cached_hash(abs_path)
+        if cached:
+            return cached
+        digest = compute_file_sha256(abs_path, cancel_flag=lambda: self.is_cancelled)
+        if digest:
+            self._store_cached_hash(abs_path, digest)
+        return digest
+
     def _handle_client_session(self, conn: socket.socket) -> None:
         """Process commands from authenticated client."""
         tracker = TransferStatsTracker()
+        cumulative_sent = 0
 
         try:
             while self.is_running and not self.is_cancelled:
@@ -277,7 +317,7 @@ class HostService:
                         conn.sendall((json.dumps({"status": "ERROR", "reason": "File not found."}) + "\n").encode("utf-8"))
                         continue
 
-                    sha256_hash = compute_file_sha256(target.absolute_path)
+                    sha256_hash = self._get_or_compute_hash(target.absolute_path)
                     resp = json.dumps({"status": "OK", "sha256": sha256_hash}) + "\n"
                     conn.sendall(resp.encode("utf-8"))
 
@@ -290,26 +330,29 @@ class HostService:
                         conn.sendall((json.dumps({"status": "ERROR", "reason": "File not found."}) + "\n").encode("utf-8"))
                         continue
 
-                    # Compute expected hash if needed
-                    expected_hash = compute_file_sha256(target.absolute_path)
+                    # Never block before streaming by reading the whole file twice.
+                    # Send cached hash immediately if known; otherwise hash in-stream on the fly.
+                    cached_hash = self._lookup_cached_hash(target.absolute_path) or ""
 
                     ready_resp = json.dumps({
                         "status": "READY",
                         "relative_path": target.relative_path,
                         "size_bytes": target.size_bytes,
                         "offset": offset,
-                        "expected_sha256": expected_hash
+                        "expected_sha256": cached_hash
                     }) + "\n"
                     conn.sendall(ready_resp.encode("utf-8"))
 
-                    # Stream binary chunks
+                    # Stream binary chunks + single-pass SHA-256 when starting from offset 0
                     logger.info(f"Streaming {target.relative_path} from offset {offset}")
                     file_sent = 0
+                    stream_hasher = hashlib.sha256() if (offset == 0 and not cached_hash) else None
 
                     def on_chunk_sent(chunk_bytes: int):
-                        nonlocal file_sent
+                        nonlocal file_sent, cumulative_sent
                         file_sent += chunk_bytes
-                        speed = tracker.update(file_sent)
+                        cumulative_sent += chunk_bytes
+                        speed = tracker.update(cumulative_sent)
                         rem_bytes = max(0, target.size_bytes - (offset + file_sent))
                         eta = tracker.calculate_eta(rem_bytes)
                         pct = ((offset + file_sent) / target.size_bytes) * 100 if target.size_bytes > 0 else 100.0
@@ -321,7 +364,7 @@ class HostService:
                                 total_files=len(self.shared_items),
                                 file_bytes_transferred=offset + file_sent,
                                 file_total_bytes=target.size_bytes,
-                                total_bytes_transferred=offset + file_sent,
+                                total_bytes_transferred=cumulative_sent,
                                 total_batch_bytes=self.total_shared_bytes,
                                 speed_mb_s=speed,
                                 eta_seconds=eta,
@@ -329,14 +372,21 @@ class HostService:
                                 status="Transferring"
                             ))
 
-                    send_file_stream(
+                    sent_now = send_file_stream(
                         sock=conn,
                         file_path=target.absolute_path,
                         offset=offset,
                         progress_callback=on_chunk_sent,
                         pause_flag=lambda: self.is_paused,
-                        cancel_flag=lambda: self.is_cancelled
+                        cancel_flag=lambda: self.is_cancelled,
+                        hasher=stream_hasher,
                     )
+                    if (
+                        stream_hasher is not None
+                        and not self.is_cancelled
+                        and (offset + sent_now) == target.size_bytes
+                    ):
+                        self._store_cached_hash(target.absolute_path, stream_hasher.hexdigest())
 
                 elif action == "DISCONNECT":
                     break

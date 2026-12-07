@@ -121,5 +121,59 @@ class TestTransfer(unittest.TestCase):
         self.assertEqual(dest_hash, self.source_hash)
         client.disconnect()
 
+    def test_single_pass_hash_caching_and_throttled_signals(self):
+        """Verify Host caches stream SHA-256 without re-reading disk and UI callbacks are throttled."""
+        client = ClientService(
+            host_ip="127.0.0.1",
+            port=self.port,
+            destination_dir=str(self.temp_client_dir),
+        )
+        ok, _ = client.connect_and_authenticate(self.host.display_code)
+        self.assertTrue(ok)
+        client.fetch_shared_files()
+
+        events = {"count": 0, "done": False}
+        client.on_progress_update = lambda _p: events.__setitem__("count", events["count"] + 1)
+        client.on_transfer_complete = lambda: events.__setitem__("done", True)
+        client.start_transfer_batch()
+
+        for _ in range(50):
+            if events["done"]:
+                break
+            time.sleep(0.1)
+
+        self.assertTrue(events["done"])
+        # Previously 15MB fired ~960 callbacks (once per 16KB TLS record); throttled must be < 50
+        self.assertLess(events["count"], 50)
+        self.assertEqual(self.host._lookup_cached_hash(str(self.test_file_path)), self.source_hash)
+        client.disconnect()
+
+    def test_corrupted_resume_prefix_rejected_by_streaming_sha256(self):
+        """Verify corrupted partial file prefix is caught by streaming SHA-256 check."""
+        _final_path, part_path = FileManager.get_destination_target(str(self.temp_client_dir), "sample_video.iso")
+        part_path.write_bytes(b"\x00" * (1024 * 1024))  # 1MB wrong prefix
+
+        client = ClientService(
+            host_ip="127.0.0.1",
+            port=self.port,
+            destination_dir=str(self.temp_client_dir),
+        )
+        ok, _ = client.connect_and_authenticate(self.host.display_code)
+        self.assertTrue(ok)
+        client.fetch_shared_files()
+
+        err_box = {"msg": None}
+        client.on_error = lambda msg: err_box.__setitem__("msg", msg)
+        client.start_transfer_batch()
+
+        for _ in range(50):
+            if err_box["msg"] is not None:
+                break
+            time.sleep(0.1)
+
+        self.assertIsNotNone(err_box["msg"])
+        self.assertIn("SHA-256", err_box["msg"])
+        client.disconnect()
+
 if __name__ == "__main__":
     unittest.main()

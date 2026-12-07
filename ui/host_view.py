@@ -28,9 +28,28 @@ from ui.worker import FunctionThread, HostBridge
 
 
 def _adapter_label(adapter: AdapterInfo) -> str:
-    state = "Cable Connected" if adapter.is_connected else "Cable Disconnected"
+    if adapter.is_connected and adapter.link_speed and adapter.link_speed != "0 bps":
+        state = f"Cable Connected, {adapter.link_speed}"
+    elif adapter.is_connected:
+        state = "Cable Connected"
+    else:
+        state = "Cable Disconnected"
     description = adapter.interface_description or adapter.name
     return f"{adapter.name} - {description} ({state})"
+
+
+def _format_link_speed_note(adapter: Optional[AdapterInfo]) -> str:
+    if adapter is None or not adapter.is_connected:
+        return "—"
+    raw = (adapter.link_speed or "").strip()
+    if not raw or raw == "0 bps":
+        return "—"
+    low = raw.lower()
+    if low.startswith("10 mbps"):
+        return f"{raw} (Hardware cap ~1.1 MB/s — check cable or NIC Speed & Duplex)"
+    if low.startswith("100 mbps"):
+        return f"{raw} (Hardware cap ~11.5 MB/s — use Gigabit port & 8-wire Cat6)"
+    return raw
 
 
 def _spaced_code(code: str) -> str:
@@ -280,6 +299,16 @@ class HostView(QWidget):
         self.ip_value = QLabel("—")
         self.ip_value.setObjectName("ipValue")
         banner.addWidget(self.ip_value)
+        speed_divider = QFrame()
+        speed_divider.setObjectName("vrule")
+        speed_divider.setFixedSize(1, 16)
+        banner.addWidget(speed_divider)
+        speed_prefix = QLabel("Link Speed:")
+        speed_prefix.setObjectName("fieldLabel")
+        banner.addWidget(speed_prefix)
+        self.link_speed_value = QLabel("—")
+        self.link_speed_value.setObjectName("ipValue")
+        banner.addWidget(self.link_speed_value)
         banner.addStretch(1)
         layout.addWidget(self.link_banner)
         return card
@@ -433,13 +462,20 @@ class HostView(QWidget):
             self.start_host_btn.setIcon(make_icon("play", 16, "#FFFFFF"))
             apply_role(self.start_host_btn, "primary")
 
-    def _set_service_status(self, text: str, kind: str, ip: str) -> None:
+    def _selected_adapter(self) -> Optional[AdapterInfo]:
+        index = self.adapter_combo.currentIndex()
+        return self.adapters[index] if 0 <= index < len(self.adapters) else None
+
+    def _set_service_status(self, text: str, kind: str, ip: str, link_speed: Optional[str] = None) -> None:
         roles = {"ok": "statusOk", "wait": "statusWait", "bad": "statusBad"}
         banners = {"ok": "linkOk", "wait": "linkWait", "bad": "linkBad"}
         self.service_pill.setText(text)
         apply_role(self.service_pill, roles[kind])
         apply_role(self.link_banner, banners[kind])
         self.ip_value.setText(ip)
+        if link_speed is None:
+            link_speed = _format_link_speed_note(self._selected_adapter())
+        self.link_speed_value.setText(link_speed)
         self.status_mark.set_state(kind)
 
     def _configured_port(self) -> int:

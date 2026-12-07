@@ -226,7 +226,12 @@ class DashboardView(QWidget):
             return
         connected = [adapter for adapter in adapters if adapter.is_connected]
         adapter = connected[0] if connected else adapters[0]
-        state = "Connected" if adapter.is_connected else "Cable Disconnected"
+        if adapter.is_connected and adapter.link_speed and adapter.link_speed != "0 bps":
+            state = f"Connected — {adapter.link_speed}"
+        elif adapter.is_connected:
+            state = "Connected"
+        else:
+            state = "Cable Disconnected"
         self.adapter_status_lbl.setText(f"Detected: {adapter.name}")
         detail = adapter.interface_description or adapter.name
         self.adapter_detail_lbl.setText(f"{detail} [{state}]")

@@ -17,7 +17,6 @@ SETTINGS_FILE = SETTINGS_DIR / "settings.json"
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "theme": "dark",
     "port": 52428,
-    "chunk_size_kb": 2048,  # 2 MB buffer size
     "default_save_dir": str(Path.home() / "Downloads" / "OneClickLAN_Transfers"),
     "auto_restore_network": True,
     "verify_sha256": True,

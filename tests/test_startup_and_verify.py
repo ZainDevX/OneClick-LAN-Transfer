@@ -192,12 +192,38 @@ class TestIpVerification(unittest.TestCase):
             app.processEvents()
             self.assertEqual(view.service_pill.text(), "Connected")
             self.assertEqual(view.ip_value.text(), "192.168.50.1")
+            self.assertEqual(view.link_speed_value.text(), "1 Gbps")
+
+            # 10 Mbps negotiated link surfaces hardware cap warning clearly
+            adapter.link_speed = "10 Mbps"
+            view.apply_adapters([adapter])
+            self.assertIn("10 Mbps", view.link_speed_value.text())
+            self.assertIn("1.1 MB/s", view.link_speed_value.text())
 
             # Latching an error must not be overwritten by background apply_adapters
             view._error_latched = True
             view._set_service_status("Configuration failed", "bad", "192.168.50.1")
             view.apply_adapters([adapter])
             self.assertEqual(view.service_pill.text(), "Configuration failed")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_streaming_buffer_setting_removed_from_settings(self):
+        from PySide6.QtWidgets import QApplication
+        from app.network_manager import NetworkManager
+        from app.settings_manager import DEFAULT_SETTINGS, SettingsManager
+        from ui.settings_view import SettingsView
+        import tempfile
+        import shutil
+
+        app = QApplication.instance() or QApplication([])
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            settings = SettingsManager(settings_file=tmp / "settings.json")
+            view = SettingsView(settings, NetworkManager(backup_dir=tmp / "backups"))
+            app.processEvents()
+            self.assertFalse(hasattr(view, "chunk_combo"))
+            self.assertNotIn("chunk_size_kb", DEFAULT_SETTINGS)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

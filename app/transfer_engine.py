@@ -1,25 +1,30 @@
 """
 High-Performance Streaming File Transfer Engine for OneClick LAN Transfer.
-Supports 100GB+ files, Gigabit Ethernet chunking, resume capability,
-real-time statistics (MB/s, ETA, progress), and SHA-256 post-transfer verification.
+Supports 100GB+ files, multi-Gigabit Ethernet saturation, resume capability,
+single-pass in-stream SHA-256 hashing, and throttled real-time statistics.
 """
 
 import os
 import time
 import socket
 import logging
+from collections import deque
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Callable, Optional, Dict, Any, List
-
-from .file_manager import FileManager, FileItem
-from .integrity import compute_file_sha256, verify_file_integrity
-from .error_handler import AppError, get_error
+from typing import Callable, Optional, Any, Deque, Tuple
 
 logger = logging.getLogger("OneClickLAN.TransferEngine")
 
-# 2MB buffer size provides optimal throughput on Windows Gigabit TCP stacks
-DEFAULT_BUFFER_SIZE = 2 * 1024 * 1024
+# Always-on maximum throughput buffers (no manual tuning required):
+# - 8 MB contiguous send chunks & file I/O buffering minimize syscall overhead
+# - 1 MB reusable recv_into buffer drains OpenSSL records with zero heap allocations
+# - 4 MB TCP kernel socket buffers + TCP_NODELAY saturate 1GbE / 2.5GbE / 10GbE links
+DEFAULT_BUFFER_SIZE = 8 * 1024 * 1024
+RECV_BUFFER_SIZE = 1 * 1024 * 1024
+FILE_IO_BUFFER_SIZE = 8 * 1024 * 1024
+SOCKET_KERNEL_BUFFER_SIZE = 4 * 1024 * 1024
+PROGRESS_MIN_INTERVAL = 0.05  # ~20 Hz UI updates; prevents Qt event-loop flooding
+
 
 @dataclass
 class TransferProgress:
@@ -35,20 +40,35 @@ class TransferProgress:
     percentage: float
     status: str  # "Transferring", "Verifying SHA-256", "Paused", "Completed", "Failed"
 
+
+def configure_high_speed_socket(sock: socket.socket) -> None:
+    """Tune a raw TCP socket for maximum LAN throughput and low control-frame latency."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, SOCKET_KERNEL_BUFFER_SIZE)
+        except OSError:
+            pass
+
+
 class TransferStatsTracker:
-    """Calculates smoothed transfer speed (MB/s) and ETA."""
+    """Calculates smoothed transfer speed (MB/s) and ETA in O(1) amortized time."""
+
     def __init__(self, window_seconds: float = 1.5):
         self.window_seconds = window_seconds
-        self.history: List[Tuple[float, int]] = []  # (timestamp, cumulative_bytes)
+        self.history: Deque[Tuple[float, int]] = deque()
         self.last_speed: float = 0.0
 
     def update(self, current_bytes: int) -> float:
-        now = time.time()
+        now = time.monotonic()
         self.history.append((now, current_bytes))
 
-        # Discard entries older than window
         cutoff = now - self.window_seconds
-        self.history = [entry for entry in self.history if entry[0] >= cutoff]
+        while len(self.history) > 2 and self.history[0][0] < cutoff:
+            self.history.popleft()
 
         if len(self.history) >= 2:
             time_delta = self.history[-1][0] - self.history[0][0]
@@ -72,19 +92,30 @@ def send_file_stream(
     chunk_size: int = DEFAULT_BUFFER_SIZE,
     progress_callback: Optional[Callable[[int], None]] = None,
     pause_flag: Optional[Callable[[], bool]] = None,
-    cancel_flag: Optional[Callable[[], bool]] = None
+    cancel_flag: Optional[Callable[[], bool]] = None,
+    hasher: Optional[Any] = None,
 ) -> int:
     """
-    Streams binary chunks of a file across the TLS socket starting from offset.
-    Yields sent bytes through progress_callback.
+    Streams binary chunks of a file across the TLS socket starting from offset
+    using a reusable zero-allocation memoryview buffer and optional single-pass hashing.
     """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Source file not found: {file_path}")
 
     file_size = os.path.getsize(file_path)
-    total_sent = 0
+    remaining_total = max(0, file_size - offset)
+    if remaining_total == 0:
+        return 0
 
-    with open(file_path, "rb") as f:
+    buf_len = max(65536, min(chunk_size, remaining_total))
+    buf = bytearray(buf_len)
+    view = memoryview(buf)
+
+    total_sent = 0
+    pending_progress = 0
+    last_emit = time.monotonic()
+
+    with open(file_path, "rb", buffering=0) as f:
         if offset > 0:
             f.seek(offset)
 
@@ -94,21 +125,32 @@ def send_file_stream(
                 break
 
             while pause_flag and pause_flag():
-                time.sleep(0.2)
+                time.sleep(0.1)
                 if cancel_flag and cancel_flag():
                     break
 
-            bytes_to_read = min(chunk_size, file_size - (offset + total_sent))
-            data = f.read(bytes_to_read)
-            if not data:
+            bytes_to_read = min(buf_len, file_size - (offset + total_sent))
+            n_read = f.readinto(view[:bytes_to_read])
+            if not n_read:
                 break
 
-            sock.sendall(data)
-            sent_len = len(data)
-            total_sent += sent_len
+            slice_view = view[:n_read]
+            if hasher is not None:
+                hasher.update(slice_view)
+
+            sock.sendall(slice_view)
+            total_sent += n_read
+            pending_progress += n_read
 
             if progress_callback:
-                progress_callback(sent_len)
+                now = time.monotonic()
+                if (now - last_emit) >= PROGRESS_MIN_INTERVAL or (offset + total_sent) >= file_size:
+                    progress_callback(pending_progress)
+                    pending_progress = 0
+                    last_emit = now
+
+    if progress_callback and pending_progress > 0:
+        progress_callback(pending_progress)
 
     return total_sent
 
@@ -118,19 +160,34 @@ def receive_file_stream(
     part_path: Path,
     expected_bytes: int,
     offset: int = 0,
-    chunk_size: int = DEFAULT_BUFFER_SIZE,
+    chunk_size: int = RECV_BUFFER_SIZE,
     progress_callback: Optional[Callable[[int], None]] = None,
     pause_flag: Optional[Callable[[], bool]] = None,
-    cancel_flag: Optional[Callable[[], bool]] = None
+    cancel_flag: Optional[Callable[[], bool]] = None,
+    hasher: Optional[Any] = None,
 ) -> int:
     """
-    Receives binary stream from TLS socket and appends directly to the .part file.
+    Receives binary stream from TLS socket into a reusable zero-allocation buffer,
+    updates an optional streaming SHA-256 hasher in RAM, and writes sequentially
+    using an 8 MB file buffer.
     """
     part_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "r+b" if part_path.exists() and offset > 0 else "wb"
 
+    if expected_bytes <= 0:
+        if mode == "wb":
+            part_path.write_bytes(b"")
+        return 0
+
+    buf_len = max(65536, min(chunk_size, expected_bytes))
+    buf = bytearray(buf_len)
+    view = memoryview(buf)
+
     total_received = 0
-    with open(part_path, mode) as f:
+    pending_progress = 0
+    last_emit = time.monotonic()
+
+    with open(part_path, mode, buffering=FILE_IO_BUFFER_SIZE) as f:
         if offset > 0:
             f.seek(offset)
 
@@ -140,21 +197,34 @@ def receive_file_stream(
                 break
 
             while pause_flag and pause_flag():
-                time.sleep(0.2)
+                time.sleep(0.1)
                 if cancel_flag and cancel_flag():
                     break
 
-            bytes_to_read = min(chunk_size, expected_bytes - total_received)
-            chunk = sock.recv(bytes_to_read)
-            if not chunk:
+            bytes_to_read = min(buf_len, expected_bytes - total_received)
+            n_recv = sock.recv_into(view[:bytes_to_read], bytes_to_read)
+            if not n_recv:
                 logger.warning(f"Connection closed by sender after {total_received}/{expected_bytes} bytes.")
                 break
 
-            f.write(chunk)
-            received_len = len(chunk)
-            total_received += received_len
+            slice_view = view[:n_recv]
+            if hasher is not None:
+                hasher.update(slice_view)
+            f.write(slice_view)
+
+            total_received += n_recv
+            pending_progress += n_recv
 
             if progress_callback:
-                progress_callback(received_len)
+                now = time.monotonic()
+                if (now - last_emit) >= PROGRESS_MIN_INTERVAL or total_received >= expected_bytes:
+                    progress_callback(pending_progress)
+                    pending_progress = 0
+                    last_emit = now
+
+        f.flush()
+
+    if progress_callback and pending_progress > 0:
+        progress_callback(pending_progress)
 
     return total_received
